@@ -240,6 +240,147 @@ void runBenchmark(std::size_t numOrders, double cancelRatio, std::uint64_t seed)
               << " / " << book.sellOrderCount() << "\n";
 }
 
+std::string formatOptPrice(const std::optional<double>& p) {
+    if (!p.has_value()) {
+        return "NONE";
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2) << *p;
+    return oss.str();
+}
+
+void runAlgorithmDemo100() {
+    std::cout << "\n=== Algorithm Walkthrough: 100 Test Cases (Buy Max-Heap & Sell Min-Heap) ===\n";
+
+    OrderBook book;
+    std::vector<std::uint64_t> orderIds;
+    orderIds.reserve(100);
+
+    std::mt19937_64 rng(2026);
+    std::uniform_int_distribution<int> sideDist(0, 1);
+    std::uniform_int_distribution<int> tickDist(194, 208); // 97.00 .. 104.00 in 0.50 ticks
+    std::uniform_int_distribution<std::uint64_t> qtyDist(5, 50);
+    std::uniform_real_distribution<double> probDist(0.0, 1.0);
+
+    struct DemoStep {
+        bool isCancel = false;
+        std::size_t cancelIdx = 0;
+        Side side = Side::Buy;
+        double price = 100.0;
+        std::uint64_t qty = 10;
+    };
+
+    std::vector<DemoStep> steps;
+    steps.reserve(100);
+
+    // Cases 1-10: Seed non-crossing buy & sell orders into the two heaps.
+    steps.push_back({false, 0, Side::Buy,  97.0, 20});
+    steps.push_back({false, 0, Side::Buy,  99.0, 15});
+    steps.push_back({false, 0, Side::Buy,  98.5, 10});
+    steps.push_back({false, 0, Side::Buy,  99.5, 25});
+    steps.push_back({false, 0, Side::Buy,  99.5, 10}); // FIFO tie at 99.5
+    steps.push_back({false, 0, Side::Sell, 103.0, 20});
+    steps.push_back({false, 0, Side::Sell, 101.0, 15});
+    steps.push_back({false, 0, Side::Sell, 102.0, 10});
+    steps.push_back({false, 0, Side::Sell, 100.5, 30});
+    steps.push_back({false, 0, Side::Sell, 100.5, 15}); // FIFO tie at 100.5
+
+    // Cases 11-15: Exact match, multi-order sweep & partial fill.
+    steps.push_back({false, 0, Side::Buy,  100.5, 20}); // Partial fill on Sell #9 (30 -> 10)
+    steps.push_back({false, 0, Side::Buy,  101.0, 30}); // Sweeps Sell #9 (10), #10 (15), #7 (5 of 15)
+    steps.push_back({false, 0, Side::Sell,  99.5, 30}); // Sweeps Buy #4 (25) and Buy #5 (5 of 10)
+    steps.push_back({false, 0, Side::Buy,   99.5, 15}); // Rests at BestBid 99.5
+    steps.push_back({false, 0, Side::Sell, 101.0, 10}); // Rests at BestAsk 101.0
+
+    // Cases 16-20: Arbitrary cancellations (middle, top, already filled, non-top sell).
+    steps.push_back({true, 2,  Side::Buy, 0.0, 0}); // Cancel Buy #3 (98.5, inside heap)
+    steps.push_back({true, 4,  Side::Buy, 0.0, 0}); // Cancel Buy #5 (99.5, top of Buy heap)
+    steps.push_back({true, 3,  Side::Buy, 0.0, 0}); // Attempt cancel Buy #4 (already filled -> rejected)
+    steps.push_back({true, 7,  Side::Buy, 0.0, 0}); // Cancel Sell #8 (102.0, inside Sell heap)
+    steps.push_back({true, 5,  Side::Buy, 0.0, 0}); // Cancel Sell #6 (103.0, leaf of Sell heap)
+
+    // Cases 21-100: Deterministic mixed stream of buys, sells, and arbitrary cancels.
+    std::size_t simulatedOrderCount = 15;
+    for (int i = 21; i <= 100; ++i) {
+        if (probDist(rng) < 0.18) {
+            std::uniform_int_distribution<std::size_t> targetDist(0, simulatedOrderCount - 1);
+            steps.push_back({true, targetDist(rng), Side::Buy, 0.0, 0});
+        } else {
+            steps.push_back({
+                false,
+                0,
+                (sideDist(rng) == 0) ? Side::Buy : Side::Sell,
+                tickDist(rng) * 0.5,
+                qtyDist(rng)
+            });
+            ++simulatedOrderCount;
+        }
+    }
+
+    std::cout << std::fixed << std::setprecision(2);
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+        const auto& s = steps[i];
+        const std::size_t tradesBefore = book.trades().size();
+
+        std::cout << "[Case " << std::setw(3) << std::setfill('0') << (i + 1)
+                  << "/100] " << std::setfill(' ');
+
+        if (s.isCancel) {
+            const std::uint64_t targetId = orderIds[s.cancelIdx];
+            const bool ok = book.cancelOrder(targetId);
+            std::cout << "CANCEL #" << std::setw(2) << targetId << " -> "
+                      << (ok ? "CANCELLED (O(log N) heap removal)" : "REJECTED (not active)");
+        } else {
+            const std::uint64_t id = book.placeOrder("Demo", s.side, s.price, s.qty);
+            orderIds.push_back(id);
+            const std::size_t tradesAfter = book.trades().size();
+
+            std::cout << (s.side == Side::Buy ? "BUY " : "SELL")
+                      << " #" << std::setw(2) << id
+                      << " qty=" << std::setw(2) << s.qty
+                      << " @ " << std::setw(6) << s.price << " -> ";
+
+            if (tradesAfter == tradesBefore) {
+                std::cout << "RESTED in " << (s.side == Side::Buy ? "BuyMaxHeap" : "SellMinHeap");
+            } else {
+                const std::size_t count = tradesAfter - tradesBefore;
+                std::cout << count << " TRADE(S): ";
+                for (std::size_t t = tradesBefore; t < tradesAfter; ++t) {
+                    const auto& tr = book.trades()[t];
+                    if (t > tradesBefore) std::cout << "; ";
+                    std::cout << "[B#" << tr.buyOrderId << " x S#" << tr.sellOrderId
+                              << " qty=" << tr.quantity << " @ " << tr.price << "]";
+                }
+                const auto ord = book.getOrder(id);
+                if (ord.has_value() && ord->status == OrderStatus::PartiallyFilled) {
+                    std::cout << " (incoming PARTIAL rem=" << ord->remainingQty << ")";
+                }
+            }
+        }
+
+        // Verify book invariant: no uncrossed trade remains possible.
+        if (book.bestBid().has_value() && book.bestAsk().has_value()) {
+            require(*book.bestBid() < *book.bestAsk(), "Uncrossed invariant violated");
+        }
+
+        std::cout << " | BestBid=" << formatOptPrice(book.bestBid())
+                  << " BestAsk=" << formatOptPrice(book.bestAsk())
+                  << " | Heaps(B:" << book.buyOrderCount()
+                  << ", S:" << book.sellOrderCount() << ")\n";
+    }
+
+    const auto& st = book.stats();
+    std::cout << "\n--- 100-Case Demo Summary ---\n";
+    std::cout << "  Orders placed      : " << st.ordersPlaced << "\n";
+    std::cout << "  Trades executed    : " << st.tradesExecuted << "\n";
+    std::cout << "  Volume traded      : " << st.volumeTraded << "\n";
+    std::cout << "  Orders filled      : " << st.ordersFilled << "\n";
+    std::cout << "  Partial fill events: " << st.partialFillEvents << "\n";
+    std::cout << "  Orders cancelled   : " << st.ordersCancelled << "\n";
+    std::cout << "  Open buy / sell    : " << book.buyOrderCount()
+              << " / " << book.sellOrderCount() << "\n";
+}
+
 } // namespace
 
 int main() {
@@ -249,7 +390,9 @@ int main() {
         testPartialFillsMultiStep();
         testArbitraryCancellation();
         testIndexedHeapInvariantStress();
-        std::cout << "All correctness tests passed.\n";
+        std::cout << "All unit tests passed.\n";
+
+        runAlgorithmDemo100();
 
         runBenchmark(10'000, 0.20, 12345);
         runBenchmark(100'000, 0.20, 67890);
